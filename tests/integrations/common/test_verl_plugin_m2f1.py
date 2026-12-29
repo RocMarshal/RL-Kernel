@@ -3,6 +3,7 @@
 
 import copy
 import json
+import shutil
 
 import pytest
 import torch
@@ -12,7 +13,12 @@ from rl_engine.integrations.orchestrators.verl.m2f1 import (
     strict_response_parity,
     validate_actor_placement,
 )
-from rl_engine.integrations.orchestrators.verl.m2f1_report import verify_run
+from rl_engine.integrations.orchestrators.verl.m2f1_report import (
+    compare_prefix_cache_trial,
+    validate_prefix_cache_baseline,
+    validate_prefix_cache_benchmark,
+    verify_run,
+)
 from rl_engine.integrations.orchestrators.verl.plugin_launch import (
     EXECUTABLE_PROFILES,
     launch_plan,
@@ -149,6 +155,143 @@ def test_execution_command_requires_explicit_optimizer_and_three_updates(tmp_pat
         m2f1_arguments(one_node, **kwargs)
 
 
+def test_prefix_cache_trial_requires_a_matched_cache_off_baseline(tmp_path):
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    build_receipts(baseline, "M1F-1")
+    plan = launch_plan(
+        load_profile("M1F-1"), checkpoint="/model", train="/train", validation="/val"
+    )
+    kwargs = dict(
+        node_ips=node_ips("M1F-1"), ray_address="auto", steps=3, learning_rate=1e-4,
+        weight_decay=0.0, record_raw_data=True, fixed_data_order=True, rl_kernel_commit="a" * 40,
+    )
+    argv = m2f1_arguments(plan, output=baseline, **kwargs)
+    launch_path = baseline / "launch.json"
+    launch = json.loads(launch_path.read_text())
+    launch.update(argv=argv, fixed_data_order=True, per_request_seed=True,
+                  deterministic_batch_order=True)
+    launch_path.write_text(json.dumps(launch))
+
+    cache_arg = "actor_rollout_ref.rollout.enable_prefix_caching=true"
+    assert cache_arg not in argv
+    trial = m2f1_arguments(plan, output=tmp_path / "trial", prefix_cache_trial=True, **kwargs)
+    assert cache_arg in trial
+    validate_prefix_cache_baseline(baseline, trial, steps=3)
+    with pytest.raises(ValueError, match="outside cache and output"):
+        validate_prefix_cache_baseline(baseline, trial + ["data.train_files=/other"], steps=3)
+    with pytest.raises(ValueError, match="per-request seeds"):
+        m2f1_arguments(
+            plan, output=tmp_path / "trial", prefix_cache_trial=True,
+            per_request_seed=False, **kwargs,
+        )
+    launch["argv"].append(cache_arg)
+    launch_path.write_text(json.dumps(launch))
+    with pytest.raises(ValueError, match="caching disabled"):
+        validate_prefix_cache_baseline(baseline, trial, steps=3)
+
+
+def test_prefix_cache_trial_requires_hits_and_bitwise_logprobs_and_gradients(tmp_path):
+    baseline, trial = tmp_path / "baseline", tmp_path / "trial"
+    baseline.mkdir()
+    build_receipts(baseline, "M1F-1")
+    for file in baseline.glob("v*-generate/generated-batch.json"):
+        batch = json.loads(file.read_text())
+        for sample in batch["samples"]:
+            sample.update(num_cached_tokens=0)
+            sample["rollout_logprobs"][-1] = 0.0
+        file.write_text(json.dumps(batch))
+    shutil.copytree(baseline, trial)
+    with pytest.raises(ValueError, match="did not observe any cache hit"):
+        compare_prefix_cache_trial(baseline, trial)
+
+    file = trial / "v1-generate" / "generated-batch.json"
+    batch = json.loads(file.read_text())
+    sample = batch["samples"][0]
+    sample["num_cached_tokens"] = 1
+    file.write_text(json.dumps(batch))
+    assert compare_prefix_cache_trial(baseline, trial)["cached_prompt_tokens"] == 1
+    sample["rollout_logprobs"][-1] = -0.0
+    file.write_text(json.dumps(batch))
+    with pytest.raises(ValueError, match="FP32 logprob mismatch"):
+        compare_prefix_cache_trial(baseline, trial)
+    sample["rollout_logprobs"][-1] = 0.0
+    file.write_text(json.dumps(batch))
+    grads = trial / "actor-gradients-rank0-v2.json"
+    values = json.loads(grads.read_text())
+    values["weight"]["sha256"] = "b" * 64
+    grads.write_text(json.dumps(values))
+    with pytest.raises(ValueError, match="gradient mismatch"):
+        compare_prefix_cache_trial(baseline, trial)
+
+
+def test_prefix_cache_benchmark_requires_qualified_hits_and_matching_settings(tmp_path):
+    plan = launch_plan(
+        load_profile("M1F-1"), checkpoint="/model", train="/train", validation="/val"
+    )
+    kwargs = dict(
+        node_ips=node_ips("M1F-1"),
+        ray_address="auto",
+        output=tmp_path / "qualification",
+        steps=3,
+        learning_rate=1e-4,
+        weight_decay=0.0,
+        fixed_data_order=True,
+        rl_kernel_commit="a" * 40,
+    )
+    qualified = m2f1_arguments(plan, prefix_cache_trial=True, record_raw_data=True, **kwargs)
+    timed = m2f1_arguments(
+        plan, prefix_cache_benchmark=True,
+        **dict(kwargs, output=tmp_path / "timed", steps=28),
+    )
+    (tmp_path / "launch.json").write_text(json.dumps(dict(
+        prefix_cache_trial=True, record_raw_data=True, argv=qualified, steps=3,
+        runtime={"asset_sha256": {"/train": "data-hash"}},
+    )))
+    result = dict(status="RECEIPTS_VERIFIED", mismatch_count=0, effective_updates=3)
+    report = tmp_path / "qualification.json"
+    report.write_text(json.dumps(result))
+    with pytest.raises(ValueError, match="real hits"):
+        validate_prefix_cache_benchmark(tmp_path, timed)
+    report.write_text(json.dumps(dict(result, prefix_cache=dict(cached_prompt_tokens=1024))))
+    assert validate_prefix_cache_benchmark(tmp_path, timed)["asset_sha256"]["/train"] == "data-hash"
+    with pytest.raises(ValueError, match="settings differ"):
+        validate_prefix_cache_benchmark(tmp_path, timed + ["data.train_files=/other"])
+    with pytest.raises(ValueError, match="without recording"):
+        m2f1_arguments(plan, prefix_cache_benchmark=True, record_raw_data=True, **kwargs)
+
+
+def test_prefix_cache_benchmark_reports_both_speedup_and_memory_regression(tmp_path):
+    from benchmarks.e2e.benchmark_dsv4_rocm_prefix_cache import _compare
+
+    baseline = tmp_path / "off"
+    baseline.mkdir()
+    build_receipts(baseline, "M1F-1", with_recording=False)
+    candidate = tmp_path / "on"
+    manifest = tmp_path / "policy-v0.json"
+    manifest.write_bytes((baseline / manifest.name).read_bytes())
+    launch_path = baseline / "launch.json"
+    launch_path.write_text(json.dumps(dict(json.loads(launch_path.read_text()), runtime={})))
+
+    metrics = baseline / "metrics.jsonl"
+    rows = [json.loads(line) for line in metrics.read_text().splitlines()]
+    for row in rows:
+        row["data"]["timing_s/gen"] = 0.8
+    metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    shutil.copytree(baseline, candidate)
+    for row in rows:
+        row["data"]["timing_s/gen"] = 0.4
+    (candidate / metrics.name).write_text("".join(json.dumps(row) + "\n" for row in rows))
+    receipt = candidate / "actor-rank0-v1.json"
+    contents = json.loads(receipt.read_text())
+    contents["peak_allocated_bytes"] *= 2
+    receipt.write_text(json.dumps(contents))
+    changes = _compare(baseline, candidate, tmp_path, warmup=0, measured=3)["cache_on_minus_off"]
+    assert changes["rollout_p95_seconds"]["percent"] == pytest.approx(-50.0)
+    assert changes["response_tokens_per_second"]["percent"] == pytest.approx(100.0)
+    assert changes["peak_allocated_gib"]["percent"] == pytest.approx(100.0)
+
+
 def test_preflight_cannot_execute_on_cpu():
     if torch.version.hip:
         pytest.skip("CPU-only negative preflight")
@@ -187,6 +330,7 @@ def write_raw_records(root, profile, version, world):
             seed=request_seed(f"row-{i // 16}", i % 16),
             prompt_ids=[1, 2],
             response_ids=[3, 4, 5],
+            response_mask=[1, 1, 1],
             rollout_logprobs=[-0.5, -0.25, -1.0],
             raw_reward=1.0,
             engine_index=[i % rollout["instances"]],

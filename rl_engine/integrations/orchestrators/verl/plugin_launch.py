@@ -147,6 +147,8 @@ def m2f1_arguments(
     rl_kernel_commit=None,
     lr_decay_style=None,
     fixed_data_order=False,
+    prefix_cache_trial=False,
+    prefix_cache_benchmark=False,
 ):
     """The verl command line of one run.
 
@@ -168,6 +170,18 @@ def m2f1_arguments(
         )
     if not math.isfinite(weight_decay) or weight_decay < 0:
         raise ValueError("weight decay must be finite and nonnegative")
+    if prefix_cache_trial and not (
+        record_raw_data and per_request_seed and deterministic_batch_order and fixed_data_order
+    ):
+        raise ValueError(
+            "prefix cache trial requires raw recording, per-request seeds and fixed batch order"
+        )
+    if prefix_cache_benchmark and (
+        prefix_cache_trial
+        or record_raw_data
+        or not (per_request_seed and deterministic_batch_order and fixed_data_order)
+    ):
+        raise ValueError("prefix cache benchmark requires fixed order and seeds without recording")
     args = list(plan["argv"])
     args[6] = "dsv4_rocm_m2f1"
     values = {
@@ -197,6 +211,10 @@ def m2f1_arguments(
         values["actor_rollout_ref.actor.optim.lr_decay_style"] = lr_decay_style
     if fixed_data_order:
         values["data.shuffle"] = False
+    if prefix_cache_trial or prefix_cache_benchmark:
+        # The pinned colocated engine discards KV on sleep and clears
+        # prefix state after each weight sync, before generation resumes.
+        values["actor_rollout_ref.rollout.enable_prefix_caching"] = True
     if deterministic_batch_order:
         # verl imports the sampler module in the driver with importlib (pkg:// form); it orders the batch by data.  # noqa: E501
         values["trainer.v1.sampler.custom_sampler.path"] = (
@@ -342,6 +360,19 @@ def main():
         "shuffle. A run that must see the same prompts as another run states it here",
     )
     parser.add_argument("--dry-run", action="store_true")
+    cache_mode = parser.add_mutually_exclusive_group()
+    cache_mode.add_argument(
+        "--prefix-cache-baseline",
+        type=Path,
+        metavar="RUN_DIR",
+        help="qualify a prefix-cache trial against an otherwise matched cache-off run",
+    )
+    cache_mode.add_argument(
+        "--prefix-cache-qualified-run",
+        type=Path,
+        metavar="RUN_DIR",
+        help="benchmark without raw recording after a matched cache-on qualification",
+    )
     parser.add_argument("--node-ips")
     parser.add_argument("--ray-address")
     parser.add_argument("--output")
@@ -349,6 +380,18 @@ def main():
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--weight-decay", type=float)
     args = parser.parse_args()
+    prefix_cache_trial = args.prefix_cache_baseline is not None
+    prefix_cache_benchmark = args.prefix_cache_qualified_run is not None
+    if prefix_cache_trial and (
+        not args.record_raw_data
+        or not args.fixed_data_order
+        or args.no_per_request_seed
+        or args.no_deterministic_batch_order
+    ):
+        parser.error(
+            "--prefix-cache-baseline requires --record-raw-data and --fixed-data-order "
+            "with seeds and deterministic batch ordering enabled"
+        )
     plan = launch_plan(
         load_profile(args.profile),
         checkpoint=args.checkpoint,
@@ -371,6 +414,8 @@ def main():
     if (args.sources_lock is None) != (args.checkpoint_lock is None):
         parser.error("--sources-lock and --checkpoint-lock are given together or not at all")
     if args.dry_run and not complete:
+        if prefix_cache_trial or prefix_cache_benchmark:
+            parser.error("prefix cache dry-run requires complete launch arguments")
         print(json.dumps(plan, indent=2))
         return 0
     if not complete:
@@ -393,7 +438,18 @@ def main():
         deterministic_batch_order=not args.no_deterministic_batch_order,
         lr_decay_style=args.lr_decay_style,
         fixed_data_order=args.fixed_data_order,
+        prefix_cache_trial=prefix_cache_trial,
+        prefix_cache_benchmark=prefix_cache_benchmark,
     )
+    if prefix_cache_trial:
+        from .m2f1_report import validate_prefix_cache_baseline
+
+        validate_prefix_cache_baseline(args.prefix_cache_baseline, command, args.steps)
+    qualified_runtime = None
+    if prefix_cache_benchmark:
+        from .m2f1_report import validate_prefix_cache_benchmark
+
+        qualified_runtime = validate_prefix_cache_benchmark(args.prefix_cache_qualified_run, command)
     if args.dry_run:
         plan.update(argv=command, command=shlex.join(command))
         print(json.dumps(plan, indent=2))
@@ -406,6 +462,8 @@ def main():
         args.node_ips.split(","),
         args.ray_address,
     )
+    if prefix_cache_benchmark and runtime != qualified_runtime:
+        raise ValueError("prefix cache benchmark runtime or input files differ from qualification")
     identity = (
         None
         if args.sources_lock is None
@@ -421,6 +479,8 @@ def main():
                 deterministic_batch_order=not args.no_deterministic_batch_order,
                 lr_decay_style=args.lr_decay_style,
                 fixed_data_order=args.fixed_data_order,
+                prefix_cache_trial=prefix_cache_trial,
+                prefix_cache_benchmark=prefix_cache_benchmark,
                 argv=command,
                 runtime=runtime,
                 checkpoint_identity=identity,
@@ -440,7 +500,12 @@ def main():
     if result.returncode == 0:
         from .m2f1_report import verify_run
 
-        (output / "qualification.json").write_text(json.dumps(verify_run(output), indent=2))
+        report = verify_run(output, **({"measured": args.steps} if prefix_cache_trial else {}))
+        if prefix_cache_trial:
+            from .m2f1_report import compare_prefix_cache_trial
+
+            report["prefix_cache"] = compare_prefix_cache_trial(args.prefix_cache_baseline, output)
+        (output / "qualification.json").write_text(json.dumps(report, indent=2))
     return result.returncode
 
 

@@ -126,6 +126,7 @@ class RecordingAgentLoopWorker(SeededAgentLoopWorker):
             prompt_ids=list(final.prompt_ids),
             response_ids=list(final.response_ids),
             response_mask=list(final.response_mask),
+            num_cached_tokens=final.extra_fields.get("num_cached_tokens"),
             rollout_logprobs=(
                 None if final.response_logprobs is None else list(final.response_logprobs)
             ),

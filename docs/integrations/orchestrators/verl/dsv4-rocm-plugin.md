@@ -129,6 +129,55 @@ required after a successful native Trainer exit. Keep console logs alongside
 `qualification.json`. Capture the final image digest with `RUNTIME_IMAGE_DIGEST`
 and retain host driver/library build manifests.
 
+Prefix caching is disabled by default. To qualify native vLLM prefix reuse on
+the pinned colocated path, first run the same launcher with
+`--record-raw-data --fixed-data-order`. Repeat with the same checkpoint, data,
+optimizer, topology and steps, a fresh output directory, and
+`--prefix-cache-baseline /absolute/path/to/baseline-run`. Keep the default
+per-request seeds and deterministic batch order. The trial enables local
+prefix caching for matching token prefixes within a weight version. The pinned
+engine discards KV on sleep, and verl clears caches after installing new weights.
+
+The trial requires actual cache hits after a weight update. It checks token IDs,
+raw FP32 logprobs, micro-batch order, gradient hashes and policy manifests against
+the cache-off run, in addition to the usual Actor/Rollout check before backward.
+Only a successful run writes the `prefix_cache` section in
+`qualification.json`. These instrumented runs qualify numerics; their step
+times are not a production performance comparison.
+
+For the end-to-end test, export `CHECKPOINT`, `TRAIN_DATA`, `VALIDATION_DATA`,
+`NODE_IPS`, `RAY_ADDRESS`, `LR`, `WEIGHT_DECAY`, and `RL_KERNEL_COMMIT` as
+for the launcher. Set `RLK_DSV4_E2E_OUTPUT_ROOT` to an existing writable
+directory shared by the Ray nodes. The default test profile is `M1F-1` (eight
+MI355X GPUs); set `PROFILE` to use a different supported topology.
+
+```bash
+RLK_DSV4_PREFIX_CACHE_E2E=1 python -m pytest -s -m e2e \
+  tests/e2e/test_dsv4_rocm_prefix_cache.py
+```
+
+The test starts two independent three-update runs and retains their artifacts
+and logs under the printed directory. In addition to the qualification checks,
+it matches responses served from the cache to the Actor's saved FP32 rows,
+including hits after a weight update. It is skipped unless explicitly enabled.
+
+After the cache-on run qualifies, benchmark both settings without recording
+raw tensors. Use the same pinned runtime, inputs and `RL_KERNEL_COMMIT`:
+
+```bash
+python -m benchmarks.e2e.benchmark_dsv4_rocm_prefix_cache \
+  --qualified-run /shared/dsv4-prefix-cache-XXXX/cache-on \
+  --output /shared/dsv4-prefix-cache-bench
+```
+
+Each arm runs eight warmup and twenty measured updates by default. The benchmark
+checks the native Actor/Rollout receipts and rejects different policy tensor
+hashes or measured response token counts across the arms. It writes the raw
+step samples, generation (prefill plus decode) and step p50/p95, response
+tokens/s, and peak PyTorch allocated memory to `benchmark.json`. Cache hit
+counts come from the prior qualification, not the timed runs. Use a fresh
+output directory and `--on-first` to repeat with the order reversed.
+
 After qualification, use a fresh run with 28 steps: three qualification, five
 warmup and twenty measured steps. Inspect the last twenty:
 
