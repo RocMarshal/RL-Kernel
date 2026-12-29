@@ -149,7 +149,9 @@ For the end-to-end test, export `CHECKPOINT`, `TRAIN_DATA`, `VALIDATION_DATA`,
 `NODE_IPS`, `RAY_ADDRESS`, `LR`, `WEIGHT_DECAY`, and `RL_KERNEL_COMMIT` as
 for the launcher. Set `RLK_DSV4_E2E_OUTPUT_ROOT` to an existing writable
 directory shared by the Ray nodes. The default test profile is `M1F-1` (eight
-MI355X GPUs); set `PROFILE` to use a different supported topology.
+MI355X GPUs), which requires PyTorch `2.12.0+rocm7.14.0a20260608`. Use the
+profile's pinned ROCm environment; a generic CUDA or older PyTorch image cannot
+run this test. Set `PROFILE` to use a different supported topology.
 
 ```bash
 RLK_DSV4_PREFIX_CACHE_E2E=1 python -m pytest -s -m e2e \

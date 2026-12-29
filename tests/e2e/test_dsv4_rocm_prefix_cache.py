@@ -3,6 +3,7 @@
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -11,9 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from rl_engine.integrations.orchestrators.verl.m2f1 import strict_response_parity
-
 _ROOT = Path(__file__).resolve().parents[2]
+_VERL = _ROOT / "rl_engine" / "integrations" / "orchestrators" / "verl"
 _STEPS = 3
 _OPT_IN = "RLK_DSV4_PREFIX_CACHE_E2E"
 
@@ -31,6 +31,8 @@ def _score_bits(scores):
 def _assert_hit_rows_match_actor(run, version, samples):
     """Match cache-hit responses to actual Actor rows, including duplicate responses."""
     import torch
+
+    from rl_engine.integrations.orchestrators.verl.m2f1 import strict_response_parity
 
     expected = Counter()
     for sample in samples:
@@ -100,7 +102,19 @@ def test_prefix_cache_hit_evidence_requires_each_hit_and_exact_score_bits(tmp_pa
 def test_dsv4_rocm_prefix_cache_hits_preserve_train_rollout_bits():
     import torch
 
-    assert torch.version.hip, "the prefix-cache acceptance test requires the pinned ROCm PyTorch"
+    profile = os.getenv("PROFILE", "M1F-1")
+    topology = _VERL / "verl_config" / "topologies" / f"{profile.lower()}.json"
+    if not topology.is_file():
+        pytest.fail(f"unknown DSV4 ROCm profile: {profile}", pytrace=False)
+    # Read the pins without importing integrations, which registers custom ops.
+    pins = runpy.run_path(str(_VERL / "runtime_versions.py"))
+    expected = pins["RUNTIMES"][pins["profile_architecture"](_read(topology))]["torch"]
+    if not torch.version.hip or torch.__version__ != expected:
+        pytest.fail(
+            f"{profile} requires pinned ROCm PyTorch {expected}; "
+            f"found torch={torch.__version__}, HIP={torch.version.hip!r}",
+            pytrace=False,
+        )
     required = (
         "CHECKPOINT",
         "TRAIN_DATA",
@@ -120,7 +134,6 @@ def test_dsv4_rocm_prefix_cache_hits_preserve_train_rollout_bits():
     )
     root = Path(tempfile.mkdtemp(prefix="dsv4-prefix-cache-", dir=shared))
     baseline, trial = root / "cache-off", root / "cache-on"
-    profile = os.getenv("PROFILE", "M1F-1")
     args = [
         sys.executable, "-m", "rl_engine.integrations.orchestrators.verl.plugin_launch",
         "--profile", profile,
