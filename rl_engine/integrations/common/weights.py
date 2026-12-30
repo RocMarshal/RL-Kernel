@@ -793,7 +793,13 @@ def _tensor_sha256(tensor: torch.Tensor) -> str:
         snapshot = snapshot.cpu()
     if not snapshot.is_contiguous():
         snapshot = snapshot.contiguous()
-    return hashlib.sha256(bytes(snapshot.untyped_storage())).hexdigest()
+    storage = snapshot.untyped_storage()
+    # Hash the entire storage, including offsets and padding, as before.
+    # An unsigned byte view lets hashlib read it without Python byte iteration.
+    raw = torch.empty(0, dtype=torch.uint8, device="cpu").set_(
+        storage, 0, (storage.nbytes(),), (1,)
+    )
+    return hashlib.sha256(raw.numpy()).hexdigest()
 
 
 def _resolve_cuda_device_uuid(device_index: int) -> str:

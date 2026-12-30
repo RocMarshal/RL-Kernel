@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import multiprocessing as mp
 from dataclasses import replace
 from queue import Empty
@@ -40,6 +41,23 @@ def _model() -> torch.nn.Module:
         for index, parameter in enumerate(model.parameters()):
             parameter.fill_(index + 1)
     return model
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.cuda_only)])
+def test_weight_hash_matches_legacy_storage_and_detects_bit_changes(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA")
+    # Include a signed zero and a NaN payload, with bytes outside the sliced view.
+    bits = torch.tensor([1, -2147483648, 2143289345, 3], dtype=torch.int32, device=device)
+    matrix = bits.view(torch.float32).reshape(2, 2)
+    for tensor in (matrix, matrix[1:], matrix.T, matrix[:0], torch.empty(0, device=device)):
+        snapshot = tensor.detach().cpu().contiguous()
+        assert bridge_module._tensor_sha256(tensor) == hashlib.sha256(
+            bytes(snapshot.untyped_storage())
+        ).hexdigest()
+    original = bridge_module._tensor_sha256(matrix)
+    bits[1] = 0
+    assert bridge_module._tensor_sha256(matrix) != original
 
 
 def _model_with_empty_buffer() -> torch.nn.Module:
