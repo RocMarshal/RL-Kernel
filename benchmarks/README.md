@@ -23,3 +23,22 @@ clocks, compiler flags, library versions and backend provenance identical for
 before/after comparisons. Report both raw samples and median latency; report
 throughput and peak memory separately. The refactor has no automatic performance
 regression percentage gate.
+
+For PP weight export, run the serial-versus-batched comparison on two NVIDIA
+GPUs and run the four-GPU byte and forward parity test:
+
+```bash
+python -m benchmarks.e2e.benchmark_pipeline_weight_export --local-ranks 2
+python -m pytest -q tests/integrations/common/test_native_pipeline_export.py
+```
+
+The benchmark reports the slowest-rank p50/p95, payload bytes, and peak
+PyTorch allocation. Serial export remains the default. To try the batched path
+in native verl PP export, set `RLK_PP_EXPORT_BATCHED=1` on every Actor worker.
+The batch holds at most 32 tensors or 64 MiB, except that a single oversized
+tensor is sent on its own. Batching can increase peak memory; compare on the
+target topology before enabling it.
+
+The [PP weight export benchmark results](../reports/experiments/pipeline-weight-export-benchmark.md)
+include uniform and mixed-size workloads and commands to repeat the comparison
+on NVIDIA GPUs.

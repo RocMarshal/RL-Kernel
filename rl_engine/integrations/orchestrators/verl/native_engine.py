@@ -8,6 +8,7 @@ MCore constructs and schedules the model; RLK owns packed loading/operator
 bindings, the raw-score boundary and versioned export/update only.
 """
 
+import os
 from contextlib import ExitStack
 from dataclasses import dataclass
 
@@ -318,6 +319,7 @@ class RLKNativeMegatronEngine(MegatronEngineWithLMHead):
                 pp_group=parallel_state.get_pipeline_model_parallel_group(),
                 dp_group=parallel_state.get_data_parallel_group(),
                 weight_version=self.rlk_weight_version,
+                max_inflight_tensors=32 if os.environ.get("RLK_PP_EXPORT_BATCHED") == "1" else 1,
             ),
             None,
         )
